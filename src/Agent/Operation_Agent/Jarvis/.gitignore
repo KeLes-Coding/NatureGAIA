@@ -1,0 +1,10 @@
+# --- .gitignore ---
+config.yaml
+.vscode/
+jarvis/runs/
+__pycache__/
+*.pyc
+.env
+temp_localhost
+.test
+test_input_function.py
