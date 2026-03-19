@@ -661,13 +661,15 @@ For example, if the original description was "Analyze the results" and the previ
             proxies = {"http": self.proxy, "https": self.proxy} if self.proxy else None
 
             # 发送请求
-            response = requests.post(
-                self.api_url,
-                headers=self.headers,
-                json=payload,
-                # proxies=proxies,
-                timeout=360,  # 设置超时
-            )
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.post(
+                    self.api_url,
+                    headers=self.headers,
+                    json=payload,
+                    proxies=proxies,
+                    timeout=360,  # 设置超时
+                )
             response.raise_for_status()  # 检查 HTTP 错误
 
             # --- 尝试从响应中提取干净的文本 ---

@@ -138,13 +138,15 @@ Provide your JSON output now:"""
 
             timeout_seconds = 60
 
-            response = requests.post(
-                self.api_url,
-                headers=self.headers,
-                json=payload,
-                # proxies=proxies,
-                timeout=timeout_seconds,
-            )
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.post(
+                    self.api_url,
+                    headers=self.headers,
+                    json=payload,
+                    proxies=proxies,
+                    timeout=timeout_seconds,
+                )
             response.raise_for_status()
 
             # --- 调试：打印完整的原始响应 ---

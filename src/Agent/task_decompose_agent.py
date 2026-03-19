@@ -254,6 +254,53 @@ Output ONLY the JSON object. No introductory phrases, no explanations, no apolog
         # print(f"---\n{potential_json}\n---") # 取消注释以查看提取的具体内容
         return potential_json
 
+    def _save_offline_fallback(self, complex_task: str, task_id: str, reason: str) -> Optional[str]:
+        """
+        在在线分解不可用时，生成一个最小可执行的离线分解结果并保存。
+        """
+        agent_name = "jarvis_agent"
+        agent_device = "android"
+        if isinstance(self.agent_list, list) and self.agent_list:
+            valid_agents = {
+                a.get("agent_name"): a.get("operating_device")
+                for a in self.agent_list
+                if a.get("agent_name")
+            }
+            if agent_name not in valid_agents:
+                # 若没有 jarvis_agent，则退化到列表中的第一个 agent
+                first_name = next(iter(valid_agents.keys()))
+                agent_name = first_name
+                agent_device = valid_agents[first_name] or "unknown"
+            else:
+                agent_device = valid_agents.get(agent_name, "android") or "android"
+
+        fallback_result = OrderedDict(
+            [
+                ("Task", complex_task),
+                ("Task_ID", task_id),
+                ("atomic_tasks_numbers", 1),
+                (
+                    "atomic_tasks",
+                    [
+                        OrderedDict(
+                            [
+                                ("atomic_tasks_ID", 1),
+                                ("atomic_tasks_description", complex_task),
+                                ("atomic_tasks_answer", ""),
+                                ("atomic_tasks_status", "pending"),
+                                ("atomic_tasks_agent", agent_name),
+                                ("atomic_tasks_device", agent_device),
+                            ]
+                        )
+                    ],
+                ),
+                ("final_answer", ""),
+                ("decompose_fallback_reason", reason),
+            ]
+        )
+        print(f"警告：在线任务分解不可用，已启用离线兜底分解。原因: {reason}")
+        return self._save_result(fallback_result, task_id)
+
     # 修改 decompose 方法以接受 task_id 并返回路径或 None
     def decompose(self, complex_task: str, task_id: str) -> Optional[str]:
         """
@@ -279,13 +326,16 @@ Output ONLY the JSON object. No introductory phrases, no explanations, no apolog
                 print(f"信息：使用代理: {self.proxy}")
 
             # 发送 POST 请求到 API
-            response = requests.post(
-                self.api_url,
-                headers=self.headers,
-                json=self._generate_payload(complex_task),
-                # proxies=proxies,
-                timeout=360,  # 设置请求超时时间（秒）
-            )
+            with requests.Session() as session:
+                # 禁用环境变量代理，避免被宿主环境代理污染
+                session.trust_env = False
+                response = session.post(
+                    self.api_url,
+                    headers=self.headers,
+                    json=self._generate_payload(complex_task),
+                    proxies=proxies,
+                    timeout=360,  # 设置请求超时时间（秒）
+                )
             # 检查HTTP响应状态码，如果不是 2xx 则抛出异常
             response.raise_for_status()
             print(f"信息：API 请求成功，状态码: {response.status_code}")
@@ -500,7 +550,9 @@ Output ONLY the JSON object. No introductory phrases, no explanations, no apolog
         # --- 异常处理 ---
         except requests.exceptions.Timeout:
             print(f"错误：API 请求超时 ({self.api_url})。")
-            return None
+            return self._save_offline_fallback(
+                complex_task, task_id, f"timeout: {self.api_url}"
+            )
         except requests.exceptions.HTTPError as http_err:
             # 更具体地处理HTTP错误，例如打印状态码和响应体
             print(f"错误：API 请求返回 HTTP 错误: {http_err.response.status_code}")
@@ -508,18 +560,24 @@ Output ONLY the JSON object. No introductory phrases, no explanations, no apolog
                 print(f"响应内容: {http_err.response.text}")
             except Exception:
                 pass
-            return None
+            return self._save_offline_fallback(
+                complex_task, task_id, f"http_error: {http_err.response.status_code}"
+            )
         except requests.exceptions.RequestException as req_err:
             # 处理其他请求相关错误（如连接错误）
             print(f"错误：API 请求失败: {req_err}")
-            return None
+            return self._save_offline_fallback(
+                complex_task, task_id, f"request_exception: {req_err}"
+            )
         except Exception as e:
             # 捕获所有其他在分解过程中可能发生的意外错误
             print(f"错误：在 decompose 方法中发生未预料的错误: {str(e)}")
             import traceback
 
             traceback.print_exc()  # 打印完整的错误堆栈信息，便于调试
-            return None
+            return self._save_offline_fallback(
+                complex_task, task_id, f"unexpected_exception: {e}"
+            )
 
     def _validate_output(self, output: Dict) -> bool:
         """验证输出字典是否符合预期格式"""

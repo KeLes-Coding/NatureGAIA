@@ -385,7 +385,7 @@ def call_jarvis(
         current_script_path = os.path.abspath(__file__)
         current_script_dir = os.path.dirname(current_script_path)
         target_script_path = os.path.join(
-            current_script_dir, "Operation_Agent", "Jarvis_V2", "run_wrapper.py"
+            current_script_dir, "Operation_Agent", "Jarvis", "run_wrapper.py"
         )
         target_script_dir = os.path.dirname(target_script_path)
 

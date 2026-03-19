@@ -142,3 +142,11 @@ cython_debug/
 # Project specific
 config.yaml
 log/
+
+src/Agent/Operation_Agent/Jarvis2web
+src/Agent/Operation_Agent/LM_Jarvis2web
+
+scripts/
+Log/
+doc/
+data/
