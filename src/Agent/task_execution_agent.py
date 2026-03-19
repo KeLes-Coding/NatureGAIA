@@ -5,6 +5,19 @@ import os
 import re  # 导入 re 以便在 _extract_json_from_text 中使用
 from typing import Dict, List, Optional
 
+# --- 后台基础设施（可选，失败时静默降级）---
+try:
+    from src.cache.redis_client import redis_client as _redis_client
+    from src.db.crud import update_task_status as _db_update_status, save_atomic_result as _db_save_atomic
+    from src.memory.agent_memory import memory_manager as _memory_manager
+    _INFRA_AVAILABLE = True
+except Exception:
+    _redis_client = None
+    _db_update_status = None
+    _db_save_atomic = None
+    _memory_manager = None
+    _INFRA_AVAILABLE = False
+
 # 导入依赖项
 try:
     # 假设 answer_validation_agent 在同一目录下
@@ -154,6 +167,26 @@ class TaskExecutionAgent:
         print(f"\n--- [执行代理内部流程] ---")
         print(f"信息：开始执行任务流，使用的日志目录: {log_directory_path}")
 
+        # --- 标记任务为 running ---
+        task_id_str = getattr(self.original_task_data, "Task_ID", None)
+        if _INFRA_AVAILABLE and task_id_str:
+            try:
+                _db_update_status(task_id_str, "running")
+                _redis_client.set_task_status(task_id_str, {"status": "running", "current_step": 0})
+            except Exception:
+                pass
+
+        # 位置A：检索宏观记忆，作为整体参考
+        if _INFRA_AVAILABLE and _memory_manager:
+            try:
+                macro_hints = _memory_manager.search_similar(
+                    getattr(self.original_task_data, "Task", ""), "task_pattern"
+                )
+                if macro_hints:
+                    print(f"[Memory] 找到 {len(macro_hints)} 条相似任务经验")
+            except Exception:
+                pass
+
         # 步骤 1: 加载分解后的初始任务结构
         if not self.load_initial_task(log_directory_path):
             print("[执行代理失败] 无法加载初始任务文件。请检查日志目录和文件。")
@@ -186,6 +219,15 @@ class TaskExecutionAgent:
             )
 
             current_agent = current_task.get("atomic_tasks_agent")
+
+            # 位置B：检索微观记忆，作为该步骤参考
+            if _INFRA_AVAILABLE and _memory_manager:
+                try:
+                    skill_hints = _memory_manager.search_similar(user_question, "skill")
+                    if skill_hints:
+                        print(f"[Memory] 找到 {len(skill_hints)} 条相似步骤经验")
+                except Exception:
+                    pass
 
             print(f"\n>>> 当前待执行任务 ID: {task_id_int} <<<")
             print(f"任务描述: {user_question}")
@@ -224,6 +266,15 @@ class TaskExecutionAgent:
             # )
             print(f"任务{task_id_int}的执行结果为：{user_answer}")
 
+            # --- 更新 Redis 状态（原子结果在验证后按结果写入）---
+            if _INFRA_AVAILABLE and task_id_str:
+                try:
+                    _redis_client.set_task_status(
+                        task_id_str, {"status": "running", "current_step": task_id_int}
+                    )
+                except Exception:
+                    pass
+
             # 步骤 2b: 执行答案验证（如果验证代理可用且找到基准答案）
             validation_result = self._perform_validation(
                 task_id_int, user_question, user_answer
@@ -250,17 +301,35 @@ class TaskExecutionAgent:
         # 步骤 3: 循环结束后进行总结
         print("\n--- 任务执行循环结束 ---")
         if execution_successful and not self.has_more_tasks():
-            # 只有当标记为成功 *且* 确实没有更多任务时，才算完全成功
             print("[执行代理成功] 所有原子任务已成功处理完成。")
-            # 最终文件应该已在 update_task_status_and_proceed 中最后一个任务完成时保存
+            # --- 持久化最终成功状态 + 写入记忆 ---
+            if _INFRA_AVAILABLE and task_id_str:
+                try:
+                    final_answer = self.task_data.get("final_answer") if self.task_data else None
+                    _db_update_status(task_id_str, "success", final_answer)
+                    _redis_client.set_task_status(task_id_str, {"status": "success"})
+                    _memory_manager.remember_macro(
+                        task_id_str,
+                        getattr(self.original_task_data, "Task", ""),
+                        getattr(self.original_task_data, "level", None),
+                        final_answer,
+                        self.task_data.get("atomic_tasks", []),
+                    )
+                except Exception:
+                    pass
             return True
         else:
-            # 如果是中途退出或验证失败导致停止
             print("[执行代理失败或中止] 任务流程未完全成功执行。")
             if self.task_data and self.current_log_dir:
-                # 尝试保存一个最终的、可能不完整的状态文件
                 print("# 尝试保存当前（可能未完成的）最终状态...")
-                self._save_final_file()  # 尝试保存最后状态
+                self._save_final_file()
+            # --- 持久化失败状态 ---
+            if _INFRA_AVAILABLE and task_id_str:
+                try:
+                    _db_update_status(task_id_str, "failed")
+                    _redis_client.set_task_status(task_id_str, {"status": "failed"})
+                except Exception:
+                    pass
             return False
 
     def _perform_validation(
@@ -495,6 +564,44 @@ class TaskExecutionAgent:
             print(f"# 信息：任务 {current_task_id_local} 状态判定: {status_msg}。")
             output_suffix = "" if validation_passed else "_Unvalidated"  # 文件名后缀
 
+            # 位置C：写微观记忆 + DB 原子结果（仅验证通过时）
+            if validation_passed:
+                _task_id_str = getattr(self.original_task_data, "Task_ID", None)
+                if _INFRA_AVAILABLE and _task_id_str:
+                    try:
+                        from src.memory.agent_memory import _extract_keywords
+                        _cur = self.get_current_task() or {}
+                        _q = _cur.get("atomic_tasks_description", "")
+                        _atype = _cur.get("atomic_tasks_agent", "unknown")
+                        _kws = _extract_keywords(_q)
+                        # 尝试读取 Jarvis summary.json 获取执行细节
+                        _extra = {}
+                        if _atype == "jarvis_agent" and self.current_log_dir:
+                            try:
+                                import glob as _glob
+                                _jarvis_runs = _glob.glob(
+                                    os.path.join(self.current_log_dir, str(current_task_id_local),
+                                                 "jarvis", "runs", "*", "summary.json")
+                                )
+                                if _jarvis_runs:
+                                    _jarvis_runs.sort(key=os.path.getmtime, reverse=True)
+                                    with open(_jarvis_runs[0], "r", encoding="utf-8") as _f:
+                                        _summary = json.load(_f)
+                                    _extra = {
+                                        "jarvis_final_status": _summary.get("final_status"),
+                                        "jarvis_total_steps": _summary.get("total_steps"),
+                                        "jarvis_run_analytics": _summary.get("run_analytics"),
+                                    }
+                            except Exception:
+                                pass
+                        _db_save_atomic(_task_id_str, current_task_id_local, _q, user_answer, validated=True)
+                        _memory_manager.remember_skill(
+                            _task_id_str, current_task_id_local,
+                            _q, user_answer, _atype, _kws, extra=_extra
+                        )
+                    except Exception:
+                        pass
+
             # 步骤 3a: 尝试更新下一个任务的描述 (如果存在下一个任务)
             if next_task_exists:
                 print(
@@ -531,6 +638,21 @@ class TaskExecutionAgent:
             print(
                 f"# 错误：任务 {current_task_id_local} 验证失败: {fail_desc}。流程中止。"
             )
+            # 位置D：写失败案例记忆 + DB 原子结果
+            _task_id_str = getattr(self.original_task_data, "Task_ID", None)
+            if _INFRA_AVAILABLE and _task_id_str:
+                try:
+                    from src.memory.agent_memory import _extract_keywords
+                    _cur_task = self.get_current_task() or {}
+                    _q = _cur_task.get("atomic_tasks_description", "")
+                    _atype = _cur_task.get("atomic_tasks_agent", "unknown")
+                    _kws = _extract_keywords(_q)
+                    _db_save_atomic(_task_id_str, current_task_id_local, _q, user_answer, validated=False)
+                    _memory_manager.remember_error(
+                        _task_id_str, current_task_id_local, _q, user_answer, fail_desc, _atype, _kws
+                    )
+                except Exception:
+                    pass
             # 保存标记为失败的状态文件
             output_file = f"Task_Split_{current_task_id_local}_Failed.json"
             self._save_task_data(output_file)  # 尝试保存失败状态

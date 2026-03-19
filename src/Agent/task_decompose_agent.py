@@ -6,6 +6,16 @@ import os
 from typing import Dict, List, Optional  # 引入 Optional 用于类型提示
 from collections import OrderedDict
 
+# --- 后台基础设施（可选，失败时静默降级）---
+try:
+    from src.cache.redis_client import redis_client as _redis_client
+    from src.db.crud import save_task as _db_save_task
+    _INFRA_AVAILABLE = True
+except Exception:
+    _redis_client = None
+    _db_save_task = None
+    _INFRA_AVAILABLE = False
+
 import sys
 import os
 
@@ -318,6 +328,13 @@ Output ONLY the JSON object. No introductory phrases, no explanations, no apolog
             print("错误：任务描述 (complex_task) 不能为空。")
             return None
 
+        # --- 写入 DB 记录（如果基础设施可用）---
+        if _INFRA_AVAILABLE and _db_save_task:
+            try:
+                _db_save_task(task_id, complex_task)
+            except Exception:
+                pass
+
         print(f"开始分解任务 ID: {task_id} 使用模型: {self.model}")
         try:
             # 设置代理（如果提供了）
@@ -543,6 +560,18 @@ Output ONLY the JSON object. No introductory phrases, no explanations, no apolog
 
             # 调用内部方法保存结果到文件
             save_directory_path = self._save_result(final_ordered_result, task_id)
+
+            # --- 写入 Redis 缓存（如果基础设施可用）---
+            if _INFRA_AVAILABLE and _redis_client and save_directory_path:
+                try:
+                    import hashlib
+                    cache_key = f"decompose:{hashlib.md5(complex_task.encode()).hexdigest()}"
+                    _redis_client.set_llm_cache(
+                        cache_key,
+                        json.dumps(final_ordered_result, ensure_ascii=False),
+                    )
+                except Exception:
+                    pass
 
             # 返回保存文件的目录路径
             return save_directory_path

@@ -1,0 +1,10 @@
+# 后台升级新增依赖
+# 安装: pip install -r requirements_backend.txt
+
+sqlalchemy==2.0.36
+pymysql==1.1.1
+redis==5.2.1
+fastapi==0.115.6
+uvicorn==0.32.1
+mcp>=1.0.0
+python-dotenv==1.0.1
